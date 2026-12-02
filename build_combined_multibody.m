@@ -19,14 +19,14 @@ clear; clc;
 % ---------------- Toggles & Configuration ----------------
 noise_on    = 1;        % Sec. V-C sensor noise + wheel torque noise
 dist_on     = 1;        % Sec. V-C external disturbance torque
-target_on   = 1;        % Eq. (59) competitive target PD torque
+target_on   = 0;        % Eq. (59) competitive target PD torque
 drift_check = true;     % Run free-drift momentum check first
 
 % Reaction wheel sizing preset (values in rw_params.m):
 %   'realistic_hr16' -> Honeywell HR16-50 datasheet values (tau_max = 0.2 N*m, h_max = 50 N*m*s, 9.0 kg)
 %   'hr16_100'       -> Honeywell HR16-100, largest standard HR16 (tau_max = 0.2 N*m, h_max = 100 N*m*s, 12 kg)
 %   'high_torque'    -> Over-sized wheels matched to paper's 20 N*m authority (tau_max = 15 N*m). Not a real wheel.
-rw_preset = 'realistic_hr16';
+rw_preset = 'high_torque';
 
 v = ver;
 if ~any(strcmp({v.Name}, 'Simscape')) || ~any(strcmp({v.Name}, 'Simscape Multibody'))
@@ -46,12 +46,13 @@ w0 = [0.02; -0.01; -0.01];                      % Initial angular velocity (rad/
 umax = 20;                                      % Paper's idealized torque limit |u_i| <= 20 N m
 ts = 0.1; tend = 200;                           % Sampling time and duration (s)
 kpt = 0.02*jt; kdt = 0.05*jt;                   % Eq. (59) target competitive PD gains
-noise_var = 1e-4;                               % N(0, 1e-4) sensor noise variance
+noise_var = 1e-8;                               % N(0, 1e-4) read as std 1e-4, as in Figs. 8 and 11
 settle_tol = 0.05;                              % 5% settling error margin
 
 % ---------------- Reaction Wheel Parameters (Tetrahedral 4-Wheel Array) ----------------
 addpath(here);
 rw = rw_params(rw_preset);   % sizing, mass, locked inertia, friction and torque error for the preset
+rw.taumax = 1; rw.hmax = 75; % wheel size used for the PAKMPC results
 rw.ts = ts;
 rw.seed = 20;           % wheel noise seeds 21:24, drift seeds 31:34 (as before the swap), apart from sensor seeds 1:6
 if ~isfile(fullfile(here, 'rw_array_lib.slx')), build_rw_array; end
@@ -59,10 +60,12 @@ if ~isfile(fullfile(here, 'rw_array_lib.slx')), build_rw_array; end
 % ---------------- Spacecraft Geometry & Inertia Accounting ----------------
 ls = sqrt(6*js(1,1)/ms);                        % Servicer cube side -> 1.5 m
 lt = sqrt(6/mt*(trace(jt) - 2*diag(jt)'));      % Target box -> 1.73 x 1.70 x 1.73 m
+lv = 0.6*lt;                                    % Target box as drawn (graphics only)
 gap = 0.2;                                      % Docking ring gap between faces (m)
 r = [0; ls/2 + gap + lt(2)/2; 0];               % Target CoM relative to Servicer CoM (m)
 c = mt*r/(ms + mt);                             % Combined CoM in Servicer frame (m)
-kp = 40; kd = 400;                              % Stand-in PD gains
+addpath(fullfile(here, 'dev-pakmpc'), '-end');
+pakmpc_opt = struct('adapt', 1, 'rho', 1e-6, 'gamma', 0, 'rlqr', 1, 'umax', umax, 'jc', jc);
 
 % Inertia about the combined CoM. The array block carries its own rotor mass and
 % locked inertia (rw.mass, rw.ilock about the servicer frame). The hull gets the rest of ms.
@@ -130,18 +133,18 @@ addbox_translucent(mdl, sv, 'Servicer Body (Translucent)', [0 0 0], [ls ls ls], 
 
 tg = addrt(mdl, sv, 'Target Frame', r, [], [380 200]);
 addinertia(mdl, tg, 'Target', mt, jt, [480 200]);
-addbox_translucent(mdl, tg, 'Target Body', [0 0 0], lt, [0.85 0.7 0.25], 1.0, [560 200]);
+addbox_translucent(mdl, tg, 'Target Body', [0 0 0], lv, [0.85 0.7 0.25], 1.0, [560 200]);
 
 % Docking ring between faces
-addcyl(mdl, sv, 'Docking Ring', [0 ls/2 0], [0 ls/2 + gap 0], 0.35, [0.35 0.35 0.35], [460 280]);
+addcyl(mdl, sv, 'Docking Ring', [0 ls/2 0], [0 r(2) - lv(2)/2 0], 0.35, [0.35 0.35 0.35], [460 280]);
 
 % Two three-link robotic arms
 k = 0;
 for s = [-1 1]
     pts = [s*0.3*ls,         ls/2,        0;
-           s*(lt(1)/2+0.35), ls/2 + 0.25, 0;
-           s*(lt(1)/2+0.45), r(2) - 0.2,  0;
-           s*lt(1)/2,        r(2),        0];
+           s*(lv(1)/2+0.35), ls/2 + 0.25, 0;
+           s*(lv(1)/2+0.45), r(2) - 0.2,  0;
+           s*lv(1)/2,        r(2),        0];
     for j = 1:3
         k = k + 1;
         addcyl(mdl, sv, sprintf('Arm %d Link %d', (s+3)/2, j), pts(j,:), pts(j+1,:), 0.05, ...
@@ -149,12 +152,12 @@ for s = [-1 1]
     end
 end
 
-% Solar panels on Target's +-x sides
+% Solar panels on Servicer's +-x sides
 for s = [-1 1]
     i = (s+3)/2;
-    addcyl(mdl, tg, sprintf('Panel Boom %d', i), [s*lt(1)/2 0 0], [s*(lt(1)/2 + 0.25) 0 0], 0.03, ...
+    addcyl(mdl, sv, sprintf('Panel Boom %d', i), [s*ls/2 0 0], [s*(ls/2 + 0.25) 0 0], 0.03, ...
         [0.5 0.5 0.5], [700, 120 + 60*i]);
-    addbox_translucent(mdl, tg, sprintf('Solar Panel %d', i), [s*(lt(1)/2 + 0.25 + 0.9) 0 0], [1.8 0.9 0.03], ...
+    addbox_translucent(mdl, sv, sprintf('Solar Panel %d', i), [s*(ls/2 + 0.25 + 0.9) 0 0], [1.8 0.9 0.03], ...
         [0.85 0.65 0.15], 1.0, [820, 120 + 60*i]);
 end
 
@@ -188,11 +191,11 @@ setscript([mdl '/Sensor'], {
 
 ctl = add_block('simulink/User-Defined Functions/MATLAB Function', [mdl '/Controller'], 'Position', [740 520 880 640]);
 setscript([mdl '/Controller'], {
-    'function tau = pd(wm, qm)'
-    '% Stand-in controller for PAKMPC u*_0|k'
-    sprintf('kp = %.17g; kd = %.17g;', kp, kd)
-    's = 1; if qm(1) < 0, s = -1; end'
-    'tau = -kp*s*qm(2:4) - kd*wm;'});
+    'function tau = pakmpc(wm, qm)'
+    'coder.extrinsic(''pakmpc_block'');'
+    'tau = zeros(3, 1);'
+    'tau = pakmpc_block(wm, qm);'});
+set_param(mdl, 'StartFcn', 'clear pakmpc_block');
 sat = add_block('simulink/Discontinuities/Saturation', [mdl '/Torque Limit'], 'UpperLimit', num2str(umax), ...
     'LowerLimit', num2str(-umax), 'Position', pos(920, 540));
 
@@ -313,6 +316,7 @@ fprintf('\n--- Run 2: Realistic Tetrahedral Reaction Wheel Actuation (%s) ---\n'
 rw.dist = noise_on;
 set_param(g_ideal, 'Gain', '0'); set_param(g_rw, 'Gain', '1');
 set_param(gt, 'Gain', num2str(target_on)); set_param(gd, 'Gain', num2str(dist_on));
+pakmpc_opt.umax = 0.95; % no wheel is asked for more than 1 N m after allocation
 save_system(mdl); % Leave saved model in RW closed-loop mode
 out_rw = sim(mdl, 'StopTime', num2str(tend));
 

@@ -10,45 +10,22 @@ function r = pakmpc_sim(o)
 %   seed    measurement noise seed
 %   dscale  scale on the disturbance tau_d
 
-p = params(); hp = hyperparams();
+p = params();
 d = struct('adapt', 0, 'rho', 0, 'gamma', 0, 'tend', 250, 'wheels', 0, 'rlqr', 1, ...
     'jc', p.Jc, 'q0', p.q0, 'seed', 1, 'dscale', 1);
 f = fieldnames(o);
 for k = 1:numel(f), d.(f{k}) = o.(f{k}); end
 o = d;
 p.Jc = o.jc;
-if o.wheels, p.umax = 0.95; end % no wheel is asked for more than 1 N m after allocation
-hp.rho = o.rho; hp.gamma = o.gamma;
-dt = p.dt; N = hp.N;
-m = quat_koopman(hp.N_phi, p.Js, dt); % controller model, nominal inertia
-mt = quat_koopman(hp.N_phi, p.Jc, dt); % true inertia, for the exact Delta B only
-n = m.n;
+o.umax = p.umax;
+if o.wheels, o.umax = 0.95; end % no wheel is asked for more than 1 N m after allocation
+c = pakmpc_init(o);
+dt = p.dt;
 t = 0:dt:o.tend; nt = numel(t);
 sd = 1e-4; % noise std on q_v and w
 dist = @(t) o.dscale*[0.1*sin(0.075*t); -0.2*sin(0.1*t); 0.15*sin(0.1*t)];
 opts = odeset('RelTol', 1e-8, 'AbsTol', 1e-10);
-qpopt = optimoptions('quadprog', 'Display', 'off');
-
-% terminal weight: DARE of the linearization at the target, w+ = w + Ts inv(Jc0) u, q_v+ = q_v + Ts/2 w
-sysd = c2d(ss([zeros(3, 6); 0.5*eye(3) zeros(3)], [inv(p.Js); zeros(3)], eye(6), 0), dt);
-p6 = idare(sysd.A, sysd.B, p.Q(1)*eye(6), o.rlqr*eye(3));
-t6 = [eye(3) zeros(3, 4); zeros(3, 4) eye(3)]; % [w; q] -> [w; q_v]
-pz = m.c'*t6'*p6*t6*m.c;
-
-% QP matrices, Eqs. (32)-(34), cost on z - Phi(x_e)
-zr = repmat(m.lift([0; 0; 0; 1; 0; 0; 0]), N + 1, 1);
-qb = blkdiag(kron(eye(N), m.c'*p.Q*m.c), pz);
-rb = kron(eye(N), p.R);
-su = [eye(3*N) zeros(3*N, 1)];
-ab = zeros((N + 1)*n, n); ak = eye(n);
-for i = 0:N
-    ab(i*n + (1:n), :) = ak;
-    ak = m.a*ak;
-end
-
 rs = RandStream('mt19937ar', 'Seed', o.seed);
-s = struct('db', zeros(n, 3), 'uw', zeros(3, 0), 'dzw', zeros(n, 0), ...
-    'm', zeros(n, 3), 'v', zeros(n, 3), 't', 0);
 x = zeros(7, nt); x(:, 1) = [p.w0; o.q0/norm(o.q0)];
 tau = zeros(3, nt - 1);
 if o.wheels
@@ -59,44 +36,13 @@ if o.wheels
     drift = zeros(4, 1);
     rsw = RandStream('mt19937ar', 'Seed', 2);
 end
-z1 = []; zp = []; bp = []; up = [];
 st = zeros(1, nt - 1); en = 0;
 for k = 1:nt - 1
     xm = x(:, k);
     xm([1:3 5:7]) = xm([1:3 5:7]) + sd*randn(rs, 6, 1);
     xm(4:7) = xm(4:7)/norm(xm(4:7));
-    w = xm(1:3);
     t0 = tic;
-    phi = m.lift(xm);
-    bn = m.b(xm); % nominal B(x_k), Eq. (20)
-    if o.adapt == 1 && ~isempty(zp)
-        s = update_db(s, up, phi - m.a*zp - bp*up, hp);
-    elseif o.adapt == 2
-        s.db = mt.b(x(:, k)) - bn;
-    end
-    b = bn + s.db;
-
-    bb = zeros((N + 1)*n, 3*N);
-    for i = 1:N
-        for j = 1:i
-            bb(i*n + (1:n), 3*(j - 1) + (1:3)) = ab((i - j)*n + (1:n), :)*b;
-        end
-    end
-    if isempty(z1), e = zeros(n, 1); else, e = phi - z1; end % interpolated initial state, Eq. (31)
-    sv = [bb ab*e];
-    hreg = zeros(3*N + 1); hreg(end) = p.gamma_e*(e'*e);
-    H = 2*(sv'*qb*sv + su'*rb*su + hreg); H = (H + H')/2;
-    f = 2*sv'*qb*(ab*phi - zr);
-    g = m.u2tau(w, zeros(3, 1)); % |tau_i| <= umax mapped to u, w held over the horizon
-    lb = [repmat(-p.umax - g, N, 1); 0];
-    ub = [repmat(p.umax - g, N, 1); double(any(e))];
-    v = quadprog(H, f, [], [], [], [], lb, ub, [], qpopt);
-    if isempty(v), v = zeros(3*N + 1, 1); end
-
-    u = v(1:3);
-    z1 = m.a*(phi + v(end)*e) + b*u;
-    tau(:, k) = min(max(m.u2tau(w, u), -p.umax), p.umax);
-    zp = phi; bp = bn; up = m.tau2u(w, tau(:, k));
+    [tau(:, k), c] = pakmpc_step(c, xm, x(:, k));
     st(k) = toc(t0);
 
     tk = t(k); tauk = tau(:, k);
