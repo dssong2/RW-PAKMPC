@@ -65,7 +65,7 @@ gap = 0.2;                                      % Docking ring gap between faces
 r = [0; ls/2 + gap + lt(2)/2; 0];               % Target CoM relative to Servicer CoM (m)
 c = mt*r/(ms + mt);                             % Combined CoM in Servicer frame (m)
 addpath(fullfile(here, 'dev-pakmpc'), '-end');
-pakmpc_opt = struct('adapt', 1, 'rho', 1e-6, 'gamma', 0, 'rlqr', 1, 'umax', umax, 'jc', jc);
+pakmpc_opt = struct('adapt', 1, 'rho', 3e-7, 'gamma', 0, 'rlqr', 1, 'umax', umax, 'jc', jc);
 
 % Inertia about the combined CoM. The array block carries its own rotor mass and
 % locked inertia (rw.mass, rw.ilock about the servicer frame). The hull gets the rest of ms.
